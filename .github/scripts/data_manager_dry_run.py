@@ -12,6 +12,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import sleep
 from uuid import uuid4
 
 import httpx
@@ -48,12 +49,21 @@ class MembershipChanged(ValueError):
     """Only this condition can restart a validated family."""
 
 
+class OrderVerificationError(ValueError):
+    """Readback failure with a fixed message safe for the public run summary."""
+
+
+class InconsistentOrderRead(OrderVerificationError):
+    """A product order that may be different on a fresh Shopify read."""
+
+
 @dataclass
 class RunProgress:
     phase: str = "initializing Data Manager"
     families: int = 0
     completed: int = 0
     write_attempted: bool = False
+    verification_rechecks: int = 0
 
 
 def report_failure(progress, error):
@@ -69,6 +79,8 @@ def report_failure(progress, error):
         reason = " The Shopify GraphQL request failed."
     elif isinstance(error, MembershipChanged):
         reason = " Collection membership changed again after the permitted refresh."
+    elif isinstance(error, OrderVerificationError):
+        reason = f" {error}"
     message = f"Stopped while {progress.phase}.{reason}"
     if progress.families:
         message += f" Completed {progress.completed} of {progress.families} eligible families."
@@ -92,13 +104,15 @@ def summarize_failure(progress):
 def verify_order(live, members, verified, *, allow_changed=False):
     """Check the confirmed prefix even when Shopify added or removed members."""
     for cid, order in members.items():
-        state = live[cid]
+        state = live.get(cid)
+        if state is None:
+            raise OrderVerificationError("Shopify did not return a collection in the order check.")
         current = state["products"]
         if cid in verified and state["sortOrder"] != "MANUAL":
-            raise ValueError("A target is no longer manually sorted.")
+            raise OrderVerificationError("A target is no longer manually sorted.")
         present = set(current)
         if len(current) != len(present):
-            raise ValueError("Ambiguous paginated Shopify order.")
+            raise InconsistentOrderRead("Shopify returned duplicate products across pages of a collection.")
         original = set(order)
         if original != present and not allow_changed:
             raise MembershipChanged("Collection membership changed.")
@@ -107,7 +121,7 @@ def verify_order(live, members, verified, *, allow_changed=False):
             prefix = [pid for pid in order[:end] if pid in present]
             survivors = [pid for pid in current if pid in original]
             if survivors[:len(prefix)] != prefix:
-                raise ValueError("Shopify order differs from previously applied positions.")
+                raise InconsistentOrderRead("Shopify order differs from previously applied positions.")
 
 
 def submit_moves(bulk, directory, moves):
@@ -253,7 +267,17 @@ def run_family(bulk, root, directory, snapshot, collection_query, product_query,
                             if moves or (last_write and not prior_write):
                                 last_write = members, verified
                             progress.phase = "verifying the order after a reorder batch"
-                            check_live()
+                            try:
+                                check_live()
+                            except InconsistentOrderRead:
+                                if not moves:
+                                    raise
+                                # Give Shopify one fresh read after a completed mutation.
+                                # Re-submitting the moves could disrupt an already-correct order.
+                                progress.phase = "rechecking the order after a reorder batch"
+                                progress.verification_rechecks += 1
+                                sleep(3)
+                                check_live()
                 if any(positions[cid] != len(order) for cid, order in orders.items()):
                     raise ValueError("Incomplete family order.")
             if not apply:
@@ -326,7 +350,8 @@ def main():
             action = "Verified live order for" if apply else "Previewed"
             with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
                 print(f"{action} {total} CSV batches across {len(bases)} selected families. "
-                      f"Pre-write refreshes: {refreshes}. Verified post-write recoveries: {recoveries}.", file=summary)
+                      f"Pre-write refreshes: {refreshes}. Verified post-write recoveries: {recoveries}. "
+                      f"Order verification rechecks: {progress.verification_rechecks}.", file=summary)
         finally:
             bulk.close()
 

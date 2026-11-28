@@ -37,6 +37,8 @@ class SimulatedShop:
         self.orders = {cid: [r["__parentId"] for r in self.product_rows if r["id"] == cid]
                        for cid in self.metadata}
         self.changes = 0
+        self.stale_order = None
+        self.stale_reads = 0
 
     def close(self):
         pass
@@ -61,6 +63,12 @@ class SimulatedShop:
             start = int(variables["after"] or 0)
             end = start + 250
             order = self.orders[cid]
+            if cid == BASE and self.stale_reads:
+                order = self.stale_order
+                if not start:
+                    self.events.append("stale order read")
+                if end >= len(order):
+                    self.stale_reads -= 1
             self.events.append("read " + cid)
             return {"collection": {"sortOrder": self.metadata[cid]["sortOrder"], "products": {
                 "edges": [{"node": {"id": pid}} for pid in order[start:end]],
@@ -100,6 +108,9 @@ class SimulatedShop:
     def run_mutation(self, spec, definition, variables, result, identifier):
         from app.shopify.bulk import MutationResult
         rows = read_rows(variables)
+        if self.scenario in ("stale-once", "stale-twice") and self.stale_order is None:
+            self.stale_order = self.orders[BASE].copy()
+            self.stale_reads = 1 if self.scenario == "stale-once" else 2
         for row in rows:
             cid = row["id"]
             assert self.metadata[cid]["sortOrder"] == "MANUAL"
@@ -130,7 +141,8 @@ def simulate(root, scenario):
     shop.extract_job_ids = BulkManager.extract_job_ids
     mode = "dry-run" if scenario == "preview" else "apply-all"
     with patch.object(adapter, "ShopifyClient", return_value=shop), patch.object(
-            adapter, "BulkManager", return_value=shop), patch.object(sys, "argv", ["workflow", mode, str(root)]):
+            adapter, "BulkManager", return_value=shop), patch.object(
+            adapter, "sleep"), patch.object(sys, "argv", ["workflow", mode, str(root)]):
         try:
             adapter.main()
             if scenario == "already-sorted":
@@ -203,6 +215,24 @@ class RecoveryTests(unittest.TestCase):
         self.assertGreaterEqual(events[start:end].count("read " + CHILD), 2)
         self.assertFalse(any(e.startswith("write") for e in events[start:end]))
         self.assertEqual(events.count("export 12"), 1)
+
+    def test_stale_post_write_order_is_rechecked_without_replaying_the_batch(self):
+        events, _ = self.exercise("stale-once")
+        read = events.index("stale order read")
+        self.assertEqual(events.count("stale order read"), 1)
+        self.assertIn("write " + BASE, events[:read])
+        next_write = next(i for i in range(read, len(events)) if events[i].startswith("write "))
+        self.assertGreaterEqual(events[read:next_write].count("read " + BASE), 4)
+        self.assertIn("Order verification rechecks: 1", self.summary)
+
+    def test_persistent_post_write_mismatch_stops_after_one_recheck(self):
+        events, _ = self.exercise("stale-twice", False)
+        self.assertEqual(events.count("stale order read"), 2)
+        self.assertFalse(any(e.startswith("write ") for e in events[events.index("stale order read"):]))
+        self.assertNotIn("export 12", events)
+        self.assertIn("rechecking the order", self.summary)
+        self.assertIn("Shopify order differs from previously applied positions", self.summary)
+        self.assertNotIn(BASE, self.summary)
 
     def test_conflicting_post_write_order_stops_before_next_family(self):
         events, error = self.exercise("conflict", False)
