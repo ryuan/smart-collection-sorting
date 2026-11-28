@@ -8,12 +8,16 @@ import re
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+import httpx
+
 from app.shopify.bulk import BulkManager, SPECS
-from app.shopify.client import ShopifyClient
+from app.shopify.client import ShopifyClient, ShopifyRequestError
 from app.shopify.relationships import RelationshipResolver
 from app.shopify.schema import SchemaInspector
 from app.source import load_source
@@ -42,6 +46,47 @@ def export(bulk, query_path, destination, *, allow_empty=False):
 
 class MembershipChanged(ValueError):
     """Only this condition can restart a validated family."""
+
+
+@dataclass
+class RunProgress:
+    phase: str = "initializing Data Manager"
+    families: int = 0
+    completed: int = 0
+    write_attempted: bool = False
+
+
+def report_failure(progress, error):
+    """Publish only fixed messages, counts and HTTP status. Exceptions may contain private data."""
+    reason = ""
+    if isinstance(error, httpx.TimeoutException):
+        reason = " An HTTP request timed out."
+    elif isinstance(error, httpx.HTTPStatusError):
+        reason = f" The HTTP request returned status {error.response.status_code:d}."
+    elif isinstance(error, httpx.TransportError):
+        reason = " The HTTP connection failed."
+    elif isinstance(error, ShopifyRequestError):
+        reason = " The Shopify GraphQL request failed."
+    elif isinstance(error, MembershipChanged):
+        reason = " Collection membership changed again after the permitted refresh."
+    message = f"Stopped while {progress.phase}.{reason}"
+    if progress.families:
+        message += f" Completed {progress.completed} of {progress.families} eligible families."
+    if progress.write_attempted:
+        message += " A reorder was attempted. Some moves may already be visible in Shopify."
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with suppress(OSError), Path(summary).open("a", encoding="utf-8") as stream:
+            print(message, file=stream)
+
+
+@contextmanager
+def summarize_failure(progress):
+    try:
+        yield
+    except Exception as error:
+        report_failure(progress, error)
+        raise
 
 
 def verify_order(live, members, verified, *, allow_changed=False):
@@ -141,7 +186,7 @@ def plan_batch(planner, source, orders, positions, check_live):
     return moves
 
 
-def run_family(bulk, root, directory, snapshot, collection_query, product_query, apply):
+def run_family(bulk, root, directory, snapshot, collection_query, product_query, apply, progress):
     base = "gid://shopify/Collection/" + directory.name
     relationships = RelationshipResolver(bulk.client)
     planner = UpdateResourcesPlanner(SchemaInspector(bulk.client), relationships)
@@ -155,14 +200,17 @@ def run_family(bulk, root, directory, snapshot, collection_query, product_query,
     metadata = snapshot
 
     def current_metadata():
+        progress.phase = "checking collection relationships and sort modes"
         current = scoped_metadata(bulk.client, collection_query, list(snapshot))
         verify_scope(snapshot, current)
         return current
 
     while True:
+        progress.phase = "exporting products for a collection family"
         write_jsonl(directory / "collections.jsonl", metadata.values())
         try:
             export(bulk, query_path, directory / "products.jsonl", allow_empty=True)
+            progress.phase = "ranking a family and validating its output"
             plan = rank_family(root, directory)
             batches, orders = plan["batches"], plan["orders"]
             if any(cid not in snapshot or snapshot[cid]["sortOrder"] != "MANUAL" for cid in orders):
@@ -182,33 +230,41 @@ def run_family(bulk, root, directory, snapshot, collection_query, product_query,
                     # positions against the same fresh read until the next actual write.
                     verify_order(live, *prior_write, allow_changed=True)
 
+            progress.phase = "checking a family against live Shopify membership"
             check_live()
             for writing in ([False, True] if apply else [False]):
                 positions = dict.fromkeys(orders, 0)
                 for batch in batches:
+                    progress.phase = "validating a reorder batch"
                     with TemporaryDirectory(dir=directory) as source:
                         source = Path(source)
                         os.link(root / batch, source / "reorder.csv")
                         moves = plan_batch(planner, source, orders, positions, check_live)
                         if writing:
                             current_metadata()
+                            progress.phase = "checking the current order before a reorder batch"
                             check_live()
                             if moves:
+                                progress.phase = "submitting a reorder batch or waiting for its result"
+                                progress.write_attempted = True
                                 submit_moves(bulk, source, moves)
                                 prior_write = None
                             verified = positions.copy()
                             if moves or (last_write and not prior_write):
                                 last_write = members, verified
+                            progress.phase = "verifying the order after a reorder batch"
                             check_live()
                 if any(positions[cid] != len(order) for cid, order in orders.items()):
                     raise ValueError("Incomplete family order.")
             if not apply:
+                progress.phase = "verifying membership after preview validation"
                 check_live()
             return len(batches), refreshed_before, recovered_after
         except MembershipChanged:
             if last_write is not None:
                 # Never replay a submitted CSV. Independently verify the positions
                 # already written before replacing them with a fresh family plan.
+                progress.phase = "rechecking previously applied positions"
                 previous_members, previous_positions = last_write
                 live = relationships.collection_contents(previous_members)
                 verify_order(live, previous_members, previous_positions, allow_changed=True)
@@ -228,42 +284,45 @@ def main():
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     root = args.directory.resolve()
-    with TemporaryDirectory(dir=root) as tmp:
+    progress = RunProgress()
+    with summarize_failure(progress), TemporaryDirectory(dir=root) as tmp:
         settings = Settings(root_dir=Path(tmp))
         bulk = BulkManager(ShopifyClient(settings), settings)
         try:
             if args.stage == "collections":
+                progress.phase = "exporting collections"
                 export(bulk, root / "collections.graphql", root / "collections.jsonl")
                 return
+            progress.phase = "loading the approved collection families"
             pilot = args.stage.endswith("-pilot")
             if pilot != (root / "config/pilot.txt").exists():
                 raise ValueError("Run mode and private scope disagree.")
             bases = sorted((root / "bases").iterdir())
             if pilot and len(bases) != 1:
                 raise ValueError("A pilot requires exactly one eligible base.")
+            progress.families = len(bases)
             if bases:
+                progress.phase = "exporting the shared order history"
                 export(bulk, root / "orders.graphql", root / "orders.jsonl")
+            progress.phase = "loading the saved collection metadata and queries"
             snapshot = {row["id"]: row for row in iter_jsonl(root / "collections.jsonl")}
             collections = (root / "collections.graphql").read_text()
             products = (root / "products.graphql").read_text()
             apply = args.stage.startswith("apply-")
             total = refreshes = recoveries = 0
             for directory in bases:
+                progress.phase = "loading a collection family for processing"
                 if not re.fullmatch(r"[1-9][0-9]*", directory.name):
                     raise ValueError("Invalid base ID.")
                 scope = json.loads((directory / "scope.json").read_text())
                 family = {cid: snapshot[cid] for cid in scope}
-                try:
-                    n, refreshed, recovered = run_family(bulk, root, directory, family, collections, products, apply)
-                except Exception:
-                    # Shopify error text can include private identifiers or input data.
-                    with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
-                        print("Stopped while processing a family. Earlier successful moves may be visible."
-                              if apply else "Stopped while validating a family.", file=summary)
-                    raise
+                n, refreshed, recovered = run_family(
+                    bulk, root, directory, family, collections, products, apply, progress)
+                progress.completed += 1
                 total += n
                 refreshes += refreshed
                 recoveries += recovered
+            progress.phase = "writing the run summary"
             action = "Verified live order for" if apply else "Previewed"
             with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
                 print(f"{action} {total} CSV batches across {len(bases)} selected families. "

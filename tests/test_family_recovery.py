@@ -78,6 +78,9 @@ class SimulatedShop:
         result = folder / "result.jsonl"
         if path.name == "orders.graphql":
             self.events.append("export orders")
+            if self.scenario == "orders-timeout":
+                import httpx
+                raise httpx.ReadTimeout("private export details")
             result.write_bytes((self.root / "history.jsonl").read_bytes())
         else:
             number = re.search(r'collection_id:(\d+)', path.read_text())[1]
@@ -112,7 +115,7 @@ class SimulatedShop:
                 order[:2] = reversed(order[:2])
         result.write_text("".join(json.dumps({"data": {spec.response_field: {
             "job": {"id": str(i)}, "userErrors": []}}}) + "\n" for i in range(len(rows))))
-        errors = ["simulated failure"] if self.scenario == "mutation-error" else []
+        errors = ["private Shopify mutation details"] if self.scenario == "mutation-error" else []
         return MutationResult(identifier, "COMPLETED", result, {"url": "synthetic"}, errors)
 
 
@@ -121,6 +124,7 @@ def simulate(root, scenario):
     from app.shopify.bulk import BulkManager
     spec = importlib.util.spec_from_file_location("workflow_adapter", ADAPTER)
     adapter = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = adapter
     spec.loader.exec_module(adapter)
     shop = SimulatedShop(root, scenario, SimpleNamespace(root_dir=root))
     shop.extract_job_ids = BulkManager.extract_job_ids
@@ -163,13 +167,16 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         else:
             self.assertNotEqual(result.returncode, 0)
-        events, live = json.loads((root / "observed.json").read_text())
+        observed = root / "observed.json"
+        self.assertTrue(observed.exists(), result.stderr)
+        events, live = json.loads(observed.read_text())
         self.assertEqual(events.count("export orders"), 2 if scenario == "already-sorted" else 1)
         if success and scenario != "preview":
             for directory in (root / "bases").iterdir():
                 orders = json.loads((directory / "plan.json").read_text())["orders"]
                 for cid, expected in orders.items():
                     self.assertEqual(live[cid], expected)
+        self.summary = (root / "summary").read_text()
         return events, result.stderr
 
     def test_before_write_reranks_only_changed_family(self):
@@ -222,9 +229,22 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(events.count("export 10"), 2)
         self.assertFalse(any(e.startswith("write") for e in events))
 
+    def test_order_export_timeout_has_a_safe_summary(self):
+        events, _ = self.exercise("orders-timeout", False)
+        self.assertIn("exporting the shared order history", self.summary)
+        self.assertIn("An HTTP request timed out", self.summary)
+        self.assertIn("Completed 0 of 2 eligible families", self.summary)
+        self.assertNotIn("attempted", self.summary)
+        self.assertNotIn("private export details", self.summary)
+        self.assertEqual(events, ["export orders"])
+
     def test_mutation_error_stops_without_replay(self):
         events, error = self.exercise("mutation-error", False)
         self.assertIn("Shopify rejected", error)
+        self.assertIn("submitting a reorder batch", self.summary)
+        self.assertIn("Some moves may already be visible", self.summary)
+        self.assertNotIn("private Shopify mutation details", self.summary)
+        self.assertNotIn(BASE, self.summary)
         self.assertEqual(events.count("export 10"), 1)
         self.assertNotIn("export 12", events)
 
