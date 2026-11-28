@@ -57,11 +57,34 @@ class InconsistentOrderRead(OrderVerificationError):
     """A product order that may be different on a fresh Shopify read."""
 
 
+class VerifiedOrderResolver(RelationshipResolver):
+    """Read and check Shopify order when the planner is ready to use it."""
+
+    def __init__(self, client, read_orders):
+        super().__init__(client)
+        self.read_orders = read_orders
+        self.checked = False
+        self.error = None
+
+    def collection_contents(self, collection_ids):
+        try:
+            orders = self.read_orders()
+        except Exception as error:
+            # Data Manager converts resolver exceptions to planning errors.
+            # Keep the original exception for the workflow's recovery or summary.
+            self.error = error
+            raise
+        self.checked = True
+        return {cid: orders[cid] for cid in collection_ids}
+
+
 @dataclass
 class RunProgress:
     phase: str = "initializing Data Manager"
     families: int = 0
     completed: int = 0
+    batch: int = 0
+    batches: int = 0
     write_attempted: bool = False
     verification_rechecks: int = 0
 
@@ -84,6 +107,8 @@ def report_failure(progress, error):
     message = f"Stopped while {progress.phase}.{reason}"
     if progress.families:
         message += f" Completed {progress.completed} of {progress.families} eligible families."
+    if progress.batch:
+        message += f" Batch {progress.batch} of {progress.batches} in this family."
     if progress.write_attempted:
         message += " A reorder was attempted. Some moves may already be visible in Shopify."
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -178,7 +203,7 @@ def rank_family(root, directory):
     return json.loads((directory / "plan.json").read_text())
 
 
-def plan_batch(planner, source, orders, positions, check_live):
+def plan_batch(planner, source, orders, positions, check_live, *, verified_orders=None):
     data = load_source(source, "id", allow_collection_reorder_duplicates=True)
     if data.columns != ["parentId", "newPosition"]:
         raise ValueError("Unexpected reorder columns.")
@@ -188,12 +213,16 @@ def plan_batch(planner, source, orders, positions, check_live):
             raise ValueError("Batch is outside the validated order.")
         positions[cid] += 1
     mutation = planner.plan(data)
+    if verified_orders is not None and verified_orders.error is not None:
+        raise verified_orders.error
     # The pinned planner reports a fully matched CSV as this single error.
     noop = not mutation.mutations and mutation.errors == [
         "All requested collection positions already match Shopify; no moves needed."]
     if mutation.warnings or mutation.mutations.keys() - {"collection_reorder"} or (mutation.errors and not noop):
         check_live()
         raise ValueError("Data Manager preflight failed.")
+    if verified_orders is not None and not verified_orders.checked:
+        raise OrderVerificationError("The reorder batch did not use a verified Shopify order.")
     moves = mutation.mutations.get("collection_reorder", [])
     if any(payload["id"] not in orders for payload in moves):
         raise ValueError("Unexpected collection in reorder plan.")
@@ -203,7 +232,8 @@ def plan_batch(planner, source, orders, positions, check_live):
 def run_family(bulk, root, directory, snapshot, collection_query, product_query, apply, progress):
     base = "gid://shopify/Collection/" + directory.name
     relationships = RelationshipResolver(bulk.client)
-    planner = UpdateResourcesPlanner(SchemaInspector(bulk.client), relationships)
+    schema = SchemaInspector(bulk.client)
+    planner = UpdateResourcesPlanner(schema, relationships)
     refreshed_before = recovered_after = False
     last_write = None
     query_path = bulk.settings.root_dir / "products.graphql"
@@ -220,6 +250,7 @@ def run_family(bulk, root, directory, snapshot, collection_query, product_query,
         return current
 
     while True:
+        progress.batch = progress.batches = 0
         progress.phase = "exporting products for a collection family"
         write_jsonl(directory / "collections.jsonl", metadata.values())
         try:
@@ -227,6 +258,7 @@ def run_family(bulk, root, directory, snapshot, collection_query, product_query,
             progress.phase = "ranking a family and validating its output"
             plan = rank_family(root, directory)
             batches, orders = plan["batches"], plan["orders"]
+            progress.batches = len(batches)
             if any(cid not in snapshot or snapshot[cid]["sortOrder"] != "MANUAL" for cid in orders):
                 raise ValueError("Unexpected collection in offline plan.")
             members = dict(orders)
@@ -243,21 +275,31 @@ def run_family(bulk, root, directory, snapshot, collection_query, product_query,
                     # The previous plan was partially applied. Recheck its surviving
                     # positions against the same fresh read until the next actual write.
                     verify_order(live, *prior_write, allow_changed=True)
+                return live
+
+            def check_before_write():
+                current_metadata()
+                progress.phase = "checking the current order before a reorder batch"
+                return check_live()
 
             progress.phase = "checking a family against live Shopify membership"
             check_live()
             for writing in ([False, True] if apply else [False]):
                 positions = dict.fromkeys(orders, 0)
-                for batch in batches:
+                for number, batch in enumerate(batches, 1):
+                    progress.batch = number
                     progress.phase = "validating a reorder batch"
                     with TemporaryDirectory(dir=directory) as source:
                         source = Path(source)
                         os.link(root / batch, source / "reorder.csv")
-                        moves = plan_batch(planner, source, orders, positions, check_live)
+                        batch_planner = planner
+                        verified_orders = None
                         if writing:
-                            current_metadata()
-                            progress.phase = "checking the current order before a reorder batch"
-                            check_live()
+                            verified_orders = VerifiedOrderResolver(bulk.client, check_before_write)
+                            batch_planner = UpdateResourcesPlanner(schema, verified_orders)
+                        moves = plan_batch(batch_planner, source, orders, positions, check_live,
+                                           verified_orders=verified_orders)
+                        if writing:
                             if moves:
                                 progress.phase = "submitting a reorder batch or waiting for its result"
                                 progress.write_attempted = True
@@ -335,6 +377,7 @@ def main():
             apply = args.stage.startswith("apply-")
             total = refreshes = recoveries = 0
             for directory in bases:
+                progress.batch = 0
                 progress.phase = "loading a collection family for processing"
                 if not re.fullmatch(r"[1-9][0-9]*", directory.name):
                     raise ValueError("Invalid base ID.")
@@ -346,6 +389,7 @@ def main():
                 total += n
                 refreshes += refreshed
                 recoveries += recovered
+            progress.batch = 0
             progress.phase = "writing the run summary"
             action = "Verified live order for" if apply else "Previewed"
             with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:

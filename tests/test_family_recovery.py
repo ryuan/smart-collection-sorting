@@ -56,6 +56,13 @@ class SimulatedShop:
 
     def execute(self, query, variables=None):
         if "collections(first:" in query:
+            if self.scenario == "membership-changes-at-write" and not self.changes:
+                self.change_membership(remove=True)
+            if self.scenario == "order-changes-before-write" and "second run" in self.events and not self.changes:
+                order = self.orders[BASE]
+                order[0], order[1] = order[1], order[0]
+                self.changes += 1
+                self.events.append("same-membership order change")
             ids = ["gid://shopify/Collection/" + n for n in re.findall(r'id:(\d+)', query)]
             return {"collections": {"edges": [{"node": self.metadata[cid]} for cid in ids]}}
         if "query CollectionOrder" in query:
@@ -74,6 +81,7 @@ class SimulatedShop:
                 "edges": [{"node": {"id": pid}} for pid in order[start:end]],
                 "pageInfo": {"hasNextPage": end < len(order), "endCursor": str(end)}}}}
         if "query ResourceContexts" in query:
+            self.events.append("resource lookup")
             return {"nodes": [{"id": pid, "__typename": "Product"} for pid in variables["ids"]]}
         if "query IntrospectInput" in query:
             fields = [{"name": "newPosition", "type": {"kind": "SCALAR", "name": "UnsignedInt64"}}]
@@ -145,7 +153,7 @@ def simulate(root, scenario):
             adapter, "sleep"), patch.object(sys, "argv", ["workflow", mode, str(root)]):
         try:
             adapter.main()
-            if scenario == "already-sorted":
+            if scenario in ("already-sorted", "order-changes-before-write"):
                 shop.events.append("second run")
                 adapter.main()
         finally:
@@ -182,7 +190,8 @@ class RecoveryTests(unittest.TestCase):
         observed = root / "observed.json"
         self.assertTrue(observed.exists(), result.stderr)
         events, live = json.loads(observed.read_text())
-        self.assertEqual(events.count("export orders"), 2 if scenario == "already-sorted" else 1)
+        repeated = scenario in ("already-sorted", "order-changes-before-write")
+        self.assertEqual(events.count("export orders"), 2 if repeated else 1)
         if success and scenario != "preview":
             for directory in (root / "bases").iterdir():
                 orders = json.loads((directory / "plan.json").read_text())["orders"]
@@ -216,6 +225,18 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(any(e.startswith("write") for e in events[start:end]))
         self.assertEqual(events.count("export 12"), 1)
 
+    def test_membership_change_found_during_live_planning_refreshes_before_writing(self):
+        events, _ = self.exercise("membership-changes-at-write")
+        self.assertEqual(events.count("export 10"), 2)
+        refreshed = events.index("export 10", events.index("membership changed"))
+        self.assertFalse(any(e.startswith("write ") for e in events[:refreshed]))
+
+    def test_write_is_planned_from_the_verified_order_after_a_same_membership_change(self):
+        events, _ = self.exercise("order-changes-before-write")
+        after_change = events[events.index("same-membership order change"):]
+        self.assertEqual([e for e in after_change if e.startswith("write ")], ["write " + BASE])
+        self.assertNotIn("resource lookup", after_change[:after_change.index("write " + BASE)])
+
     def test_stale_post_write_order_is_rechecked_without_replaying_the_batch(self):
         events, _ = self.exercise("stale-once")
         read = events.index("stale order read")
@@ -231,6 +252,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(any(e.startswith("write ") for e in events[events.index("stale order read"):]))
         self.assertNotIn("export 12", events)
         self.assertIn("rechecking the order", self.summary)
+        self.assertIn("Batch 1 of 2 in this family", self.summary)
         self.assertIn("Shopify order differs from previously applied positions", self.summary)
         self.assertNotIn(BASE, self.summary)
 
